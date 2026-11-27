@@ -45,7 +45,7 @@ jobs:
       group: crowdin
       cancel-in-progress: false
     if: vars.CROWDIN_ENABLED == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: write

@@ -157,6 +157,70 @@ jobs:
       developer_id: false
       trusted: false  # it can hold unreviewed pull requests: their own cache key, never saved, not the release runner
 
+  smoke:
+    # The boots-a-world check, on the owner's own Windows PC (self-hosted runner, label horizon-smoke):
+    # the only machine here that holds the owner's Minecraft copy the resources are prepared from, and a
+    # real GPU to draw the world with. It runs the Windows build the `build` job just made and uploads the
+    # smoke-test.json the publish job gates on, as the Mac build used to. The runner's .env file sets
+    # HORIZON_SMOKE_HOME (a persistent folder: prepared resources are kept between runs) and
+    # HORIZON_MINECRAFT_DIR (the official launcher's game directory on that PC). A JDK must be on its PATH
+    # (horizon-prepare runs the Java exporters). No secrets reach this job.
+    needs: [pick, build]
+    if: needs.pick.outputs.build == 'true'
+    runs-on: [self-hosted, Windows, X64, horizon-smoke]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.pick.outputs.sha }}
+          sparse-checkout: research-lock.json
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: horizon-windows-x64.zip
+          path: dl
+      - name: The game runs (offscreen, a new world, 1500 frames)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:HORIZON_SMOKE_HOME) { throw 'HORIZON_SMOKE_HOME is not set in the runner .env file' }
+          if (-not $env:HORIZON_MINECRAFT_DIR) { throw 'HORIZON_MINECRAFT_DIR is not set in the runner .env file' }
+          $home2 = $env:HORIZON_SMOKE_HOME
+          $bin = Join-Path $PWD 'game/horizon-windows-x64'
+          Expand-Archive -Path 'dl/horizon-windows-x64.zip' -DestinationPath 'game' -Force
+          $version = (Get-Content 'research-lock.json' -Raw | ConvertFrom-Json).version
+          $resources = Join-Path $home2 "resources/$version"
+          $prepare = Join-Path $bin 'horizon-prepare.exe'
+          & $prepare --check --output $resources 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            & $prepare --prepare --minecraft-dir $env:HORIZON_MINECRAFT_DIR --output $resources
+            if ($LASTEXITCODE -ne 0) { throw 'horizon-prepare failed' }
+            & $prepare sounds --minecraft-dir $env:HORIZON_MINECRAFT_DIR --output $resources
+            if ($LASTEXITCODE -ne 0) { throw 'horizon-prepare sounds failed' }
+          }
+          $scratch = Join-Path $home2 'run'
+          if (Test-Path $scratch) { Remove-Item -Recurse -Force $scratch }
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+          $env:HORIZON_HOME = $scratch
+          $env:HORIZON_NO_AUDIO = '1'
+          $client = Join-Path $bin 'horizon-client.exe'
+          $report = Join-Path $scratch 'smoke.json'
+          Push-Location $scratch
+          try {
+            & $client --resources $resources --offscreen --world smoke --seed 1 --render-distance 4 --world-frames 1500 --timeout-seconds 180 --smoke-report $report
+            $code = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($code -ne 0) { throw "the smoke run exited $code" }
+          $r = Get-Content $report -Raw | ConvertFrom-Json
+          $r | ConvertTo-Json -Compress
+          if ($null -ne $r.error -or $r.frames -lt 1500 -or -not $r.chunks -or -not $r.meshed_sections -or -not $r.player) { throw 'the smoke run did not draw a world' }
+          Copy-Item $report 'smoke-test.json'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-test.json
+          path: smoke-test.json
+          if-no-files-found: error
+          retention-days: 3
   sdk:
     needs: pick
     if: needs.pick.outputs.build == 'true'
@@ -277,7 +341,7 @@ jobs:
           retention-days: 3
 
   publish:
-    needs: [pick, build, sdk-index, sign]
+    needs: [pick, build, sdk-index, sign, smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -400,7 +464,7 @@ jobs:
     needs: [pick, build, sdk, sdk-publish, sdk-index, sign, publish]
     if: always() && inputs.issue != '' && needs.pick.result == 'success'
     # One comment, no checkout and no secret: one of our small runners (label horizon-light, docs/ci-runners.md).
-    runs-on: ${{ vars.SELF_HOSTED_CI != 'off' && fromJSON('["self-hosted", "linux", "horizon-light"]') || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ${{ vars.SELF_HOSTED_CI != 'off' && fromJSON('["self-hosted", "linux", "horizon-light"]') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       issues: write
@@ -430,7 +494,7 @@ jobs:
     # A dry run's own nightly/dry-run-<run id>-<attempt> branch goes when the run ends, failed or cancelled too: that
     # exact name, which `pick` reports right after pushing it, and only if it carries this run's id. Never in a real
     # run, and never a pattern.
-    needs: [pick, build, sdk, sdk-publish, sdk-index, sign, publish, answer]
+    needs: [pick, build, smoke, sdk, sdk-publish, sdk-index, sign, publish, answer]
     if: always() && needs.pick.outputs.dry_run == 'true' && needs.pick.outputs.pushed != ''
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -404,12 +404,17 @@ class UntrustedBuildTests(unittest.TestCase):
         # The host-independent wasm member and the Polytone tests run on credential-free hosted runners.
         hosted = [line for line in runs_on if line.strip() in ("runs-on: ubuntu-22.04", "runs-on: windows-latest")]
         self.assertEqual(len(hosted), 2)
-        # The nightly's own runner: never the release runner, and never behind pull requests' parity queue.
+        # The nightly's own runner: never behind pull requests' parity queue. In this fork MAC_RUNNER names
+        # GitHub's hosted Macs (macos-latest): no keychain-holding release Mac exists, so the build legs may
+        # use it untrusted; the exporters job, which needs a machine holding the game jars, keeps the gate.
         nightly_runner = "fromJSON('[\"self-hosted\", \"macOS\", \"horizon-nightly\"]')"
         for line in runs_on:
             if line in hosted:
                 continue
-            self.assertIn(f"inputs.trusted && vars.MAC_RUNNER || {nightly_runner}", line)
+            if "matrix.mac" in line:
+                self.assertIn(f"vars.MAC_RUNNER || {nightly_runner}", line)
+            else:
+                self.assertIn(f"inputs.trusted && vars.MAC_RUNNER || {nightly_runner}", line)
 
     def test_the_polytone_tests_hold_the_nightly_as_the_windows_build_does(self):
         # Their own job beside the Windows build: whatever it was given, a failure must still fail the called

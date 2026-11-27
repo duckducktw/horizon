@@ -58,7 +58,7 @@ jobs:
   plan:
     name: fuzz plan
     cache-mode: none
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       data: ${{ steps.access.outputs.data }}
@@ -196,7 +196,7 @@ jobs:
     cache-mode: none
     needs: plan
     if: needs.plan.outputs.data == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       HORIZON_NO_SCCACHE: "1"
@@ -241,7 +241,7 @@ jobs:
     name: fuzz ${{ matrix.runner }}/${{ matrix.of }}
     needs: [plan, build]
     if: needs.plan.outputs.data == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     cache-mode: none
     strategy:
@@ -457,7 +457,7 @@ jobs:
     cache-mode: none
     needs: [plan, fuzz]
     if: always() && needs.plan.outputs.head != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

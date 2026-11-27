@@ -61,9 +61,9 @@ def gnu_date() -> bool:
         return False
 
 
-# verify's parts: our checks runners only with SELF_HOSTED_CI=all, Blacksmith's otherwise.
+# verify's parts: our checks runners only with SELF_HOSTED_CI=all, GitHub's otherwise (this fork: no Blacksmith).
 ONLY_WITH_ALL = re.compile(r"^\$\{\{ vars\.SELF_HOSTED_CI == 'all' && fromJSON\('\[\"self-hosted\", \"linux\", "
-                           r"\"horizon-checks\"\]'\) \|\| 'blacksmith-\d+vcpu-ubuntu-2404' \}\}$")
+                           r"\"horizon-checks\"\]'\) \|\| 'ubuntu-24\.04' \}\}$")
 TRUSTED_WRITES = re.compile(r"^\s*(contents|actions|packages|id-token|deployments|attestations): write", re.M)
 # actions: write can start workflows too; cancel-on-close needs it to cancel runs and runs no checkout at all.
 CANCELS_RUNS = {"cancel-on-close.yml cancel"}
