@@ -12,6 +12,9 @@ use std::sync::{Arc, LazyLock};
 
 pub const URL: &str = horizon_addresses::HOSTING_PARTNER;
 
+/// This fork ships without the sponsor banner: the Servers page and the sidebar never show it.
+pub const SHOWN: bool = false;
+
 /// How long the sidebar's banner stays on screen, counted over every start, before a "Hide" shows
 /// beside its label: long enough to be seen, then the player may put it away for good.
 pub const SEEN_BEFORE_HIDE: u64 = 180;

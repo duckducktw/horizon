@@ -123,8 +123,9 @@ pub fn server_players(address: &str) -> Option<horizon_telemetry::server_status:
 
 /// How many play on the official server now ([`server_players`]). None when it doesn't answer
 /// or there is no official server.
-pub fn official_players(address: &str) -> Option<u64> {
-    server_players(address).map(|players| players.online)
+pub fn official_players(_address: &str) -> Option<u64> {
+    // This fork shows no promotion for the official server, so it never asks how many play.
+    None
 }
 
 /// Sends [`official_players`] to the window as `Msg::OfficialPlayers` now and every minute, on
