@@ -3,10 +3,35 @@
 Horizon signs players in with their Microsoft account in the launcher and joins online-mode
 (authenticated) servers like vanilla 26.3 does. The launcher plays only with an account that owns
 Minecraft: Java Edition ([the owner gate](#the-owner-gate)), as that account, on LAN and
-offline-mode servers too. There are no offline names. This note is the design, the status of each
-part and what Ludovic has to register.
+offline-mode servers too.
 
-## What Ludovic registers (needs his accounts)
+## Status: sign-in works without an app registration
+
+Two routes sign a player in, and the launcher takes the first one it can:
+
+1. **Xbox Live (`sisu`), `launcher/src/sisu.rs`** — the route the official Minecraft launcher and
+   every third-party launcher take. It uses Microsoft's public Xbox Live client id
+   (`00000000402b5328`) and Minecraft's title id (`1794566092`), then exchanges the XSTS token that
+   carries the title for a Minecraft token at `api.minecraftservices.com/launcher/login`.
+   `launcher/login` accepts those tokens, so **no Azure app registration and no approval from
+   Mojang are needed**. This is what a build with no `HORIZON_MSA_CLIENT_ID` uses.
+2. **This build's own Azure app**, `HORIZON_MSA_CLIENT_ID` — the device-code flow described below.
+   It needs Mojang's approval of the app before `login_with_xbox` accepts it.
+
+The sign-in page is shown in a WebKitGTK webview (`launcher/src/sisu_webview.rs`), which catches the
+redirect before it navigates. Catching it matters: Microsoft rewrites the address bar to
+`removed=true` once the page renders, so a player who copies the address afterwards usually gets no
+code.
+
+The per-device Xbox Live credentials (the P-256 signing key, the device token and the session id)
+are kept in the account's secrets beside the refresh token, so renewing a sign-in never asks the
+player to sign in again.
+
+**Verified end to end** on Linux: sign-in through route 1, then joining an online-mode server behind
+a Velocity proxy with `online-mode = true`. Velocity's `AuthSessionHandler` authenticated the
+player, i.e. the session was genuine and not an offline one.
+
+## The Azure app registration (route 2 only)
 
 Nothing below can be done by an agent: the app registrations belong to Ludovic. A build without
 the client ID can't sign in, so its launcher can't start the game ("This build of the launcher has
@@ -28,7 +53,7 @@ no Microsoft sign-in"); release builds have it.
    `api.minecraftservices.com/authentication/login_with_xbox` (HTTP 403, "Invalid app registration")
    until Mojang approves them. Apply with the form linked from https://aka.ms/mce-reviewappid
    (Minecraft Java "App ID review"), giving the client ID above, the app name, the project URL
-   (https://github.com/brandonmathew/horizon) and a short description ("open-source Minecraft Java
+   (https://github.com/duckducktw/horizon) and a short description ("open-source Minecraft Java
    Edition client written in Rust; signs players in to join online-mode servers"). Approval takes
    days to weeks; sign-in fails at the Minecraft step with "This app is not approved by Mojang yet"
    until then.
