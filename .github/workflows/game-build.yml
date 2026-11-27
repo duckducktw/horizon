@@ -68,13 +68,16 @@ jobs:
           retention-days: 3
 
   exporters:
-    # This runner holds the maintainer's own pinned Minecraft jars. Only our classes leave it. An untrusted build
-    # goes to the Mac mini's nightly runner (macOS + horizon-nightly: ludovics-mac-mini-nightly, beside the one that
-    # runs pull requests' parity jobs, so a nightly never waits behind their queue), never the release runner
-    # (MAC_RUNNER: ludovics-mac-mini-release) nor parity-main's.
-    runs-on: ${{ inputs.trusted && vars.MAC_RUNNER || fromJSON('["self-hosted", "macOS", "horizon-nightly"]') }}
-    # Three full preparations (two isolated, one batched) besides the compile, and up to 60 min of waiting for turns
-    # at compiling on the Mac (tools/compile_lock.py), shared by the job's compiles.
+    # This runner holds the owner's own pinned Minecraft jars. Only our classes leave it. In this fork an
+    # untrusted build runs on the owner's Windows PC (self-hosted, horizon-exporters: the same machine as the
+    # Nightly's smoke runner), never a release runner. The preparation is horizon-prepare's own player flow
+    # (compile-exporters --prepare, importing from the owner's Minecraft folder: the same code that prepares
+    # resources on players' Windows PCs), not the parity hosts' shared-cache scripts, which are macOS/Linux
+    # only (tools/ci/vanilla-data.sh). A trusted build may still use MAC_RUNNER. The runner's .env file sets
+    # HORIZON_MINECRAFT_DIR (the official launcher's folder) and HORIZON_SERVER_JAR (the pinned server jar,
+    # downloaded once from the version JSON's downloads.server.url: Horizon never downloads the game itself).
+    runs-on: ${{ inputs.trusted && vars.MAC_RUNNER || fromJSON('["self-hosted", "Windows", "X64", "horizon-exporters"]') }}
+    # A first run imports and verifies the owner's whole game copy; later runs reuse what was verified.
     timeout-minutes: 150
     env:
       # An empty RUSTC_WRAPPER also overrides a build.rustc-wrapper in any cargo config. The variables cargo_isolation.py
@@ -93,46 +96,57 @@ jobs:
       - name: A fresh cargo home and no cargo configuration from outside the checkout
         # The guard comes from this workflow's commit (GITHUB_WORKFLOW_SHA: the caller's, whose ./ copy of this file
         # runs), never from the checkout it checks, which may be an older commit without it. It is fetched into a new
-        # folder and run by the system's own curl and Python (curl -q: no curlrc; python3 -I -S: no environment, no
-        # site), and the step passes only when its last line says it finished.
+        # folder and run by the system's own curl and Python (curl.exe, Windows' own client; py -I -S: no environment,
+        # no site), and the step passes only when its last line says it finished.
+        shell: pwsh
         run: |
-          set -euo pipefail
-          [ -x /usr/bin/python3 ] || { echo "::error::/usr/bin/python3 is missing"; exit 1; }
-          dir="$(/usr/bin/mktemp -d "$RUNNER_TEMP/workflow-tools.XXXXXX")"
-          url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/tools/ci/cargo_isolation.py"
-          /usr/bin/curl -q --fail --silent --show-error --proto '=https' --proto-redir '=https' --max-redirs 0 \
-            --noproxy '*' --max-time 60 --retry 5 -o "$dir/cargo_isolation.py" "$url"
-          out="$(/usr/bin/python3 -I -S "$dir/cargo_isolation.py" "$GITHUB_WORKSPACE")" || { printf '%s\n' "$out"; exit 1; }
-          printf '%s\n' "$out"
-          [ "${out##*$'\n'}" = "cargo isolation: clean" ] || { echo "::error::the cargo guard did not finish"; exit 1; }
-      - run: bash tools/ci/runner-env.sh
-        env:
-          # Nightly, dry-run and release Mac jobs don't read machine-shared caches: no sccache, and a fresh cargo home
-          # per run (rustup's toolchains stay the machine's).
-          HORIZON_NO_SCCACHE: '1'
-      - run: bash tools/ci/vanilla-data.sh
-      - name: The preparer, compiled in its turn
-        shell: bash
-        # target/ is gone after the clean checkout, and vanilla-data.sh builds the preparer only when it prepares
-        # afresh. Its own step, exec'd, so a cancelled job's signals reach the turn's holder (tools/compile_lock.py).
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:RUNNER_TEMP ('workflow-tools.' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/tools/ci/cargo_isolation.py"
+          curl.exe -q --fail --silent --show-error --proto '=https' --proto-redir '=https' --max-redirs 0 --noproxy '*' --max-time 60 --retry 5 -o "$dir\cargo_isolation.py" $url
+          if ($LASTEXITCODE -ne 0) { throw 'the cargo guard could not be fetched' }
+          $out = @(& py -3.13 -I -S "$dir\cargo_isolation.py" "$env:GITHUB_WORKSPACE")
+          $out | ForEach-Object { $_ }
+          if ($LASTEXITCODE -ne 0) { throw 'the cargo guard refused this runner' }
+          if ($out[-1] -ne 'cargo isolation: clean') { throw 'the cargo guard did not finish' }
+      - name: The JDK the lockfile pins, on PATH
+        shell: pwsh
         run: |
-          [ -f tools/ci/compile-lock.sh ] || { echo "  compile lock: this ref has no tools/ci/compile-lock.sh: compiling without a turn"; exec cargo build --release --locked -p horizon-prepare; }
-          exec bash tools/ci/compile-lock.sh build -- cargo build --release --locked -p horizon-prepare
-      - name: Compile and validate original exporters against the pinned jars
-        shell: bash
+          $ErrorActionPreference = 'Stop'
+          $raw = Get-Content research-lock.json -Raw
+          $major = [regex]::Match($raw, '"java_major":\s*(\d+)').Groups[1].Value
+          if (-not $major) { throw 'research-lock.json names no java_major' }
+          $line = (& java -version 2>&1 | Select-Object -First 1)
+          if ($line -notmatch [regex]::Escape('"' + $major + '.')) { throw "the java on PATH is not $major`: $line" }
+          $jdk = Split-Path (Split-Path (Get-Command java).Source)
+          "JAVA_HOME=$jdk" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$jdk\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build this checkout's preparer
+        shell: pwsh
+        run: cargo build --release --locked -p horizon-prepare
+      - name: Compile the original exporters against the pinned jars
+        shell: pwsh
         run: |
-          set -euo pipefail
-          # Compiled here, never taken from the runner's shared preparations: pull requests' parity jobs
-          # write those (vanilla-data.sh links .local/exporters to them).
-          rm -rf .local/exporters
-          bundle=$(target/release/horizon-prepare compile-exporters --root "$PWD" | tail -1)
-          mkdir -p exporters
-          cp -R "$bundle/server" "$bundle/client" "$bundle/manifest.json" exporters/
-          # Only our classes and their manifest leave this runner.
-          stray=$(find exporters -type f ! -path exporters/manifest.json \
-            ! \( -name '*.class' \( -path 'exporters/server/dev/horizonlab/parity/*' -o -path 'exporters/client/dev/horizonlab/parity/*' \) \))
-          [ -z "$stray" ] || { echo "::error::not one of our classes: $stray"; exit 1; }
-          python3 tools/check_prepare_exporters.py --binary target/release/horizon-prepare
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:HORIZON_MINECRAFT_DIR) { throw 'HORIZON_MINECRAFT_DIR is not set in the runner .env file' }
+          if (-not $env:HORIZON_SERVER_JAR) { throw 'HORIZON_SERVER_JAR is not set in the runner .env file' }
+          $out = @(& .\target\release\horizon-prepare.exe compile-exporters --prepare --minecraft-dir $env:HORIZON_MINECRAFT_DIR --server-jar $env:HORIZON_SERVER_JAR --root $PWD)
+          $out | ForEach-Object { $_ }
+          if ($LASTEXITCODE -ne 0) { throw 'compile-exporters failed' }
+          "BUNDLE=$($out[-1])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - name: Validate the bundle; only our classes leave this runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force exporters | Out-Null
+          Copy-Item "$env:BUNDLE\server" exporters -Recurse
+          Copy-Item "$env:BUNDLE\client" exporters -Recurse
+          Copy-Item "$env:BUNDLE\manifest.json" exporters
+          $stray = Get-ChildItem exporters -Recurse -File | Where-Object { $_.Name -ne 'manifest.json' -and -not ($_.Extension -eq '.class' -and $_.FullName -match 'dev\horizonlab\parity\') }
+          if ($stray) { throw "not one of our classes: $($stray.FullName -join ', ')" }
+          py -3.13 tools/check_prepare_exporters.py --binary target/release/horizon-prepare.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the exporter validation failed' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: original-exporters
@@ -141,7 +155,8 @@ jobs:
           retention-days: 3
       - name: The run's cargo home removed
         if: always()
-        run: rm -rf "$RUNNER_TEMP/cargo-home"
+        shell: pwsh
+        run: Remove-Item -Recurse -Force "$env:RUNNER_TEMP\cargo-home" -ErrorAction SilentlyContinue
 
   polytone-windows:
     # The Polytone path regressions (#18051): resource paths joined with `\` list nothing on Windows. A job of its own

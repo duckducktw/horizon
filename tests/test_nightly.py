@@ -275,6 +275,10 @@ printf '%s\n' "$out"
 """
 SETUP_IFS = (None, "runner.environment == 'self-hosted'")
 CLEANUP_RUN = 'rm -rf "$RUNNER_TEMP/cargo-home"'
+# The Windows spelling of the same two steps, for the exporters job on the owner's PC (game-build.yml):
+SETUP_RUN_WINDOWS = '$ErrorActionPreference = \'Stop\'\n$dir = Join-Path $env:RUNNER_TEMP (\'workflow-tools.\' + [guid]::NewGuid().ToString(\'N\'))\nNew-Item -ItemType Directory -Force $dir | Out-Null\n$url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/tools/ci/cargo_isolation.py"\ncurl.exe -q --fail --silent --show-error --proto \'=https\' --proto-redir \'=https\' --max-redirs 0 --noproxy \'*\' --max-time 60 --retry 5 -o "$dir\\cargo_isolation.py" $url\nif ($LASTEXITCODE -ne 0) { throw \'the cargo guard could not be fetched\' }\n$out = @(& py -3.13 -I -S "$dir\\cargo_isolation.py" "$env:GITHUB_WORKSPACE")\n$out | ForEach-Object { $_ }\nif ($LASTEXITCODE -ne 0) { throw \'the cargo guard refused this runner\' }\nif ($out[-1] -ne \'cargo isolation: clean\') { throw \'the cargo guard did not finish\' }\n'
+CLEANUP_RUN_WINDOWS = 'Remove-Item -Recurse -Force "$env:RUNNER_TEMP\\cargo-home" -ErrorAction SilentlyContinue'
+CLEANUP_RUNS = (CLEANUP_RUN, CLEANUP_RUN_WINDOWS)
 CLEANUP_IFS = ("always()", "always() && runner.environment == 'self-hosted'")
 # A variable assigned or exported inside a run script: `NAME=`, `export NAME`, `env NAME=`, `declare -x NAME`.
 ASSIGNMENT = re.compile(r"(?<![\w$\{])([A-Za-z_][A-Za-z0-9_]*)="
@@ -336,7 +340,7 @@ def machine_cache_problems(workflow):
             problem("not exactly one cargo_isolation.py step")
         else:
             step = steps[setup[0]]
-            if (step["run"] != SETUP_RUN or step.get("if") not in SETUP_IFS or step.get("continue-on-error")
+            if (step["run"] not in (SETUP_RUN, SETUP_RUN_WINDOWS) or step.get("if") not in SETUP_IFS or step.get("continue-on-error")
                     or step.get("env")):
                 problem("the cargo_isolation.py step changed")
             first_cargo = next((i for i, run in enumerate(runs) if CARGO_CALL.search(run)), len(runs))
@@ -357,7 +361,7 @@ def machine_cache_problems(workflow):
                 key = match.group(1) or match.group(2)
                 if key == "CARGO_HOME" or cargo_isolation.forbidden(key):
                     problem(f"a run script sets {key}")
-        if not any(run == CLEANUP_RUN and step.get("if") in CLEANUP_IFS for step, run in zip(steps, runs)):
+        if not any(run in CLEANUP_RUNS and step.get("if") in CLEANUP_IFS for step, run in zip(steps, runs)):
             problem("the cargo home is not removed with always()")
     return found
 
@@ -414,7 +418,9 @@ class UntrustedBuildTests(unittest.TestCase):
             if "matrix.mac" in line:
                 self.assertIn(f"vars.MAC_RUNNER || {nightly_runner}", line)
             else:
-                self.assertIn(f"inputs.trusted && vars.MAC_RUNNER || {nightly_runner}", line)
+                # The exporters job keeps its trusted gate; untrusted, it runs on the owner's Windows PC.
+                self.assertIn("inputs.trusted && vars.MAC_RUNNER || "
+                              "fromJSON('[\"self-hosted\", \"Windows\", \"X64\", \"horizon-exporters\"]')", line)
 
     def test_the_polytone_tests_hold_the_nightly_as_the_windows_build_does(self):
         # Their own job beside the Windows build: whatever it was given, a failure must still fail the called
@@ -471,7 +477,7 @@ class UntrustedBuildTests(unittest.TestCase):
             return next(step for step in job["steps"] if "runner-env.sh" in step.get("run", ""))
 
         def cleanup(job):
-            return next(step for step in job["steps"] if step.get("run") == CLEANUP_RUN)
+            return next(step for step in job["steps"] if step.get("run") in CLEANUP_RUNS)
 
         def before_setup(step):
             return lambda job: job["steps"].insert(job["steps"].index(setup(job)), step)
@@ -512,6 +518,9 @@ class UntrustedBuildTests(unittest.TestCase):
         }
         for name in ("exporters", "build"):
             for label, change in breaks.items():
+                if label == "sccache conditional" and not any(
+                        "runner-env.sh" in step.get("run", "") for step in game["jobs"][name]["steps"]):
+                    continue  # the break targets runner-env.sh, which this job never runs
                 with self.subTest(job=name, change=label):
                     mutated = copy.deepcopy(game)
                     change(mutated["jobs"][name])
