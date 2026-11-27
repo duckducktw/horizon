@@ -55,18 +55,43 @@ jobs:
           cargo build --profile "${{ inputs.profile }}" -p horizon-game -p horizon-prepare -p horizon-client-lib
           echo "PROFILE=${{ inputs.profile }}" >> "$GITHUB_ENV"
 
+      - name: Build the rest of a package
+        run: |
+          set -euo pipefail
+          out="target/$PROFILE"
+          # The SDK's input list (crates/horizon-mod-package/src/sdk/inputs.json, route "package")
+          # names everything beside the game: the ctl, the preparer, the dedicated server and the
+          # wasm standard library mods compile against.
+          cargo build --profile "$PROFILE" -p horizon-server
+          cargo run --locked -p cargo-horizon-mod -- wasm-std "$out/horizon-wasm-std.wasm"
+
+      - name: Compile the exporters
+        # What `horizon-prepare compile-exporters` produces from the checkout: the vanilla data
+        # generators, compiled once here so a player never needs a JDK or the sources.
+        run: |
+          set -euo pipefail
+          ./target/$PROFILE/horizon-prepare compile-exporters --root "$PWD"
+          src=$(ls -d .local/exporters/*/ | head -1)
+          echo "EXPORTERS=$src" >> "$GITHUB_ENV"
+
       - name: Pack the game
         run: |
           set -euo pipefail
           out="target/$PROFILE"
-          mkdir -p dist/horizon
-          # The three binaries a prepared install needs: the game, and the tools beside it.
-          for bin in horizon-client horizon-prepare horizon-ctl; do
+          dir="dist/horizon-linux-x86_64"
+          mkdir -p "$dir"
+          # The game and the programs beside it.
+          for bin in horizon-client horizon-prepare horizon-ctl horizon-server; do
             test -x "$out/$bin" || { echo "missing $out/$bin" >&2; exit 1; }
-            cp "$out/$bin" dist/horizon/
+            cp "$out/$bin" "$dir/"
           done
-          tar -C dist/horizon -czf dist/horizon-linux-x86_64.tar.gz .
-          rm -rf dist/horizon
+          cp "$out/horizon-wasm-std.wasm" "$dir/"
+          # What the launcher's prepare reads from the version folder.
+          cp research-lock.json "$dir/"
+          cp -r mods "$dir/"
+          mkdir -p "$dir/exporters"
+          cp -r "$EXPORTERS"client "$EXPORTERS"server "$EXPORTERS"manifest.json "$dir/exporters/"
+          tar -czf "dist/horizon-linux-x86_64.tar.gz" -C dist horizon-linux-x86_64
           ls -la dist
 
       - name: Sign the checksums
@@ -78,8 +103,13 @@ jobs:
             echo "RELEASE_SIGNING_KEY is not set: the launcher refuses unsigned releases." >&2
             exit 1
           fi
-          tag="nightly-$(date -u +%Y-%m-%d)-$(git rev-parse --short=7 HEAD)"
+          date="$(date -u +%Y-%m-%d)"
+          commit="$(git rev-parse --short=7 HEAD)"
+          tag="nightly-$date-$commit"
           echo "TAG=$tag" >> "$GITHUB_ENV"
+          # The launcher parses the title strictly (`horizon-release-sign::build_title_version`):
+          # "<channel> <date> · <commit>", compared against the version the v2 signature is for.
+          echo "TITLE=Nightly $date · $commit" >> "$GITHUB_ENV"
           # ALSO_FOR writes SHA256SUMS.v2.sig, which current launchers require: the same list signed
           # for the release's own version rather than for a channel.
           ALSO_FOR="$tag" tools/ci/sign_release.sh "$tag" dist/horizon-linux-x86_64.tar.gz
@@ -91,6 +121,6 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            --title "Horizon $TAG" \
+            --title "$TITLE" \
             --notes "Built from $(git rev-parse HEAD) with the $PROFILE profile." \
             dist/horizon-linux-x86_64.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig
