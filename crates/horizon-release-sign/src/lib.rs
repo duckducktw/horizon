@@ -91,7 +91,8 @@ fn extra_sdk_keys() -> Vec<PublicKey> {
 
 fn repository_keys<'a>(repository: &str, keys: &'a str) -> &'a str {
     match repository {
-        "brandonmathew/horizon" => keys,
+        // This fork publishes its own signed releases from its own key (release-keys.txt).
+        "duckducktw/horizon" | "brandonmathew/horizon" => keys,
         _ => "",
     }
 }

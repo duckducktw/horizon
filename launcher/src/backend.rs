@@ -11,7 +11,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// Authority for game, launcher and native SDK release reads on this fork.
-pub const REPO: &str = "brandonmathew/horizon";
+pub const REPO: &str = "duckducktw/horizon";
 
 /// Where a crash is reported.
 pub fn issues_url() -> String {

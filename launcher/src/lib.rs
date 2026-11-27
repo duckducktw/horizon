@@ -59,6 +59,8 @@ pub mod setup_args;
 pub mod shop;
 pub mod shortcut;
 pub mod signed;
+pub mod sisu;
+pub mod sisu_webview;
 pub mod sources;
 pub mod tailscale;
 pub mod telemetry;

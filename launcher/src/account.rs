@@ -535,6 +535,10 @@ pub struct Secrets {
     /// existed passed the same check at sign-in, which refuses everyone else.
     #[serde(default = "owned_at_sign_in")]
     owns: bool,
+    /// The Xbox Live device credentials, for an account signed in through `sisu` (`sisu.rs`).
+    /// Absent for accounts signed in with this build's own Azure app registration.
+    #[serde(default)]
+    sisu: Option<crate::sisu::Device>,
 }
 fn owned_at_sign_in() -> bool {
     true
@@ -565,6 +569,38 @@ pub fn finish_sign_in_with_progress(
     Ok((account, Secrets::new(ms.refresh, mc)))
 }
 
+/// Sign in through Xbox Live's `sisu` service instead of this build's own Azure app
+/// registration (`sisu.rs`): no app registration, no approval from Mojang, and the token that
+/// comes out is accepted by `launcher/login` for online-mode servers.
+pub fn sisu_sign_in(
+    ep: &Endpoints,
+    progress: &dyn Fn(session::Phase),
+) -> Result<(Account, Secrets), String> {
+    progress(session::Phase::Microsoft);
+    let started = crate::sisu::begin()?;
+    // The Microsoft page, in a webview; the code comes back from the redirect it is caught on.
+    let code = crate::sisu::ask_browser(&started.url)?;
+    let ms = crate::sisu::complete(&started, &code)?;
+    progress(session::Phase::Xbox);
+    let xtoken = crate::sisu::xtoken(&started.device, &ms.access)?;
+    progress(session::Phase::Minecraft);
+    let (token, expires_in) = minecraft_token(ep, &xtoken)?;
+    progress(session::Phase::Ownership);
+    if !owns_game(ep, &token)? {
+        return Err(DOES_NOT_OWN.into());
+    }
+    progress(session::Phase::Profile);
+    let account = profile(ep, &token)?.ok_or(NO_PROFILE)?;
+    let mc = Minecraft {
+        token,
+        expires_at: now().saturating_add(expires_in.min(7 * 86_400)),
+        xuid: None,
+    };
+    let mut secrets = Secrets::new(ms.refresh, mc);
+    secrets.sisu = Some(started.device);
+    Ok((account, secrets))
+}
+
 impl Secrets {
     fn new(refresh_token: String, mc: Minecraft) -> Self {
         Self {
@@ -574,6 +610,7 @@ impl Secrets {
             minecraft_expires_at: mc.expires_at,
             xuid: mc.xuid,
             owns: true,
+            sisu: None,
         }
     }
 }
@@ -607,26 +644,52 @@ fn check_with(
     }
     if force || secrets.minecraft_expires_at <= now() + RENEW_BEFORE {
         progress(session::Phase::Microsoft);
-        let renewed = client_id
-            .ok_or_else(|| NOT_CONFIGURED.to_string())
-            .and_then(|id| refresh_ms(ep, id, &secrets.refresh_token));
-        let ms = match renewed {
-            Ok(ms) => ms,
+        // An account signed in through Xbox Live (`sisu`) renews with its own client id and needs
+        // the title token that `launcher/login` accepts, so it takes that route instead.
+        let device = secrets.sisu.clone();
+        let renewed: Result<Minecraft, String> = if let Some(device) = device {
+            match crate::sisu::renew(&device, &secrets.refresh_token) {
+                Ok(ms) => {
+                    // Microsoft can rotate its refresh credential even if a later service fails.
+                    secrets.refresh_token = ms.refresh;
+                    progress(session::Phase::Xbox);
+                    let xtoken = crate::sisu::xtoken(&device, &ms.access);
+                    xtoken.and_then(|xtoken| {
+                        progress(session::Phase::Minecraft);
+                        minecraft_token(ep, &xtoken)
+                    })
+                    .map(|(token, expires_in)| Minecraft {
+                        token,
+                        expires_at: now().saturating_add(expires_in.min(7 * 86_400)),
+                        xuid: secrets.xuid.clone(),
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        } else if let Some(id) = client_id {
+            match refresh_ms(ep, id, &secrets.refresh_token) {
+                Ok(ms) => {
+                    secrets.refresh_token = ms.refresh;
+                    minecraft_login(ep, &ms.access, progress)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Err(NOT_CONFIGURED.to_string())
+        };
+        match renewed {
+            Ok(mc) => {
+                let sisu = secrets.sisu.clone();
+                secrets = Secrets {
+                    owns: secrets.owns,
+                    ..Secrets::new(secrets.refresh_token.clone(), mc)
+                };
+                secrets.sisu = sisu;
+            }
             Err(e) => {
                 secrets.sign_in_required = e == SIGN_IN_AGAIN;
                 return Check::NoAnswer(e, secrets);
             }
-        };
-        // Microsoft can rotate its refresh credential even if a later service fails.
-        secrets.refresh_token = ms.refresh;
-        match minecraft_login(ep, &ms.access, progress) {
-            Ok(mc) => {
-                secrets = Secrets {
-                    owns: secrets.owns,
-                    ..Secrets::new(secrets.refresh_token, mc)
-                }
-            }
-            Err(e) => return Check::NoAnswer(e, secrets),
         }
     }
     let token = &secrets.minecraft_token;
@@ -2266,14 +2329,20 @@ impl SignIn {
             let set = |s| *thread_state.lock().unwrap() = s;
             let result = (|| {
                 let ep = Endpoints::live();
-                let client_id = client_id().ok_or(NOT_CONFIGURED)?;
-                let code = device_code(&ep, &client_id)?;
-                set(SignInState::Code(code.clone()));
-                let ms = wait_for_sign_in(&ep, &client_id, &code, &|| {
-                    thread_cancel.load(Ordering::Relaxed)
-                })?;
                 let progress = |phase| set(SignInState::Working(phase));
-                let (account, secrets) = finish_sign_in_with_progress(&ep, ms, &progress)?;
+                // This build's own Azure app when it has one; otherwise Xbox Live's `sisu`
+                // service, which needs no app registration and no approval from Mojang.
+                let (account, secrets) = match client_id() {
+                    Some(client_id) => {
+                        let code = device_code(&ep, &client_id)?;
+                        set(SignInState::Code(code.clone()));
+                        let ms = wait_for_sign_in(&ep, &client_id, &code, &|| {
+                            thread_cancel.load(Ordering::Relaxed)
+                        })?;
+                        finish_sign_in_with_progress(&ep, ms, &progress)?
+                    }
+                    None => sisu_sign_in(&ep, &progress)?,
+                };
                 progress(session::Phase::Queued);
                 let store = store();
                 let _operation = session::lock(store)?;

@@ -713,6 +713,39 @@ fn menus() -> Vec<Menu> {
 mod startup;
 
 fn main() {
+    // `sisu-login <url>`: the Microsoft sign-in window, in its own process (see sisu_webview).
+    // Handled before the game window starts, because GTK wants this process's main thread.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("sisu-sign-in") {
+        // Sign in through Xbox Live and print who it landed on. Nothing secret is printed.
+        let ep = horizon_launcher::account::Endpoints::live();
+        let result = horizon_launcher::account::sisu_sign_in(&ep, &|phase| {
+            eprintln!("  {phase:?}");
+        });
+        match result {
+            Ok((account, _secrets)) => {
+                println!("OK {} {}", account.name, account.uuid);
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("FAILED {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.get(1).map(String::as_str) == Some("sisu-login") {
+        let url = args.get(2).map(String::as_str).unwrap_or_default();
+        match horizon_launcher::sisu_webview::run(url) {
+            Ok(code) => {
+                println!("{code}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     startup::run();
 }
 

@@ -1,0 +1,95 @@
+name: fork-release
+# Publishes a signed game release for this fork (duckducktw/horizon) that the launcher can install.
+#
+# The upstream release train (release.yml / nightly-build.yml) publishes to horizon-rust/horizon, whose
+# repository is gone, so a fork has to ship its own. The launcher trusts signed checksums and scopes that
+# trust per repository (horizon-release-sign::repository_keys), so this workflow:
+#   1. builds the game for Linux x86_64,
+#   2. packs it under the asset name the launcher expects (`horizon-linux-x86_64.tar.gz`),
+#   3. signs it with tools/ci/sign_release.sh using this repository's RELEASE_SIGNING_KEY,
+#   4. publishes a `nightly-<date>-<commit>` release, the tag shape the launcher reads as newest.
+#
+# The public half of RELEASE_SIGNING_KEY is the one line in crates/horizon-release-sign/release-keys.txt.
+# Rotating the key means replacing that line AND the secret together.
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Cargo profile to build with
+        type: choice
+        options: [fast, release]
+        default: fast
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustup show active-toolchain
+
+      - name: System libraries
+        # libasound2-dev and libudev-dev: audio and controllers (horizon-dualsense). The launcher's
+        # sign-in window adds libwebkit2gtk-4.1-dev when the launcher is built too.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev libwebkit2gtk-4.1-dev libgtk-3-dev
+
+      - name: Build the game
+        run: |
+          cargo build --profile "${{ inputs.profile }}" -p horizon-game -p horizon-prepare -p horizon-ctl
+          echo "PROFILE=${{ inputs.profile }}" >> "$GITHUB_ENV"
+
+      - name: Pack the game
+        run: |
+          set -euo pipefail
+          out="target/$PROFILE"
+          mkdir -p dist/horizon
+          # The three binaries a prepared install needs: the game, and the tools beside it.
+          for bin in horizon-client horizon-prepare horizon-ctl; do
+            test -x "$out/$bin" || { echo "missing $out/$bin" >&2; exit 1; }
+            cp "$out/$bin" dist/horizon/
+          done
+          tar -C dist/horizon -czf dist/horizon-linux-x86_64.tar.gz .
+          rm -rf dist/horizon
+          ls -la dist
+
+      - name: Sign the checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_SIGNING_KEY:-}" ]]; then
+            echo "RELEASE_SIGNING_KEY is not set: the launcher refuses unsigned releases." >&2
+            exit 1
+          fi
+          tag="nightly-$(date -u +%Y-%m-%d)-$(git rev-parse --short=7 HEAD)"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          # ALSO_FOR writes SHA256SUMS.v2.sig, which current launchers require: the same list signed
+          # for the release's own version rather than for a channel.
+          ALSO_FOR="$tag" tools/ci/sign_release.sh "$tag" dist/horizon-linux-x86_64.tar.gz
+          ls -la dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            --title "Horizon $TAG" \
+            --notes "Built from $(git rev-parse HEAD) with the $PROFILE profile." \
+            dist/horizon-linux-x86_64.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig dist/SHA256SUMS.v2.sig

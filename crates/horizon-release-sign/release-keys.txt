@@ -1,5 +1,5 @@
 # The public keys Horizon's releases are signed with (docs/security.md, "Signed updates"): one base64 Ed25519
 # key per line. The launcher and horizon-server build these in and refuse a download no key here signed.
-# The private keys exist only as the RELEASE_SIGNING_KEY secret(s) of the repository's `release` environment.
-# Changing this file needs the repository owner's review (.github/CODEOWNERS).
-aiJiLgOhE5VAyJQG3CdFTI2uWP7iJYNVp23wOJ2Qec0=
+# This fork (duckducktw/horizon) ships its own release key: the private half is the RELEASE_SIGNING_KEY
+# secret of this repository's `release` environment.
+2lMspc86I/UkX3uPDgLObvJAGOJuSBxHqIbDn+vGx9o=
